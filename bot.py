@@ -299,8 +299,10 @@ class Bot:
                         buttons.append(fallback)
                     elif str(part).strip() and part != "—":
                         labels.append(str(part).strip())
-            if fallback_row_names and isinstance(row[0], dict):
-                labels.insert(0, row[0]["button"]["text"])
+            if fallback_row_names:
+                name = row[0][0]
+                if isinstance(name, dict):
+                    labels.insert(0, name["button"]["text"])
             if labels:
                 lines.append(" · ".join(labels))
             if buttons:
@@ -421,27 +423,25 @@ class Bot:
             url = subscription(user)
             user_id = user.get("id")
             name = user["username"]
-            issue = "—"
-            usage_label = "Использование неизвестно"
+            usage_label = "Н/Д"
             if user_id:
                 if user_id not in usage:
                     devices = self.panel.devices(user_id)
-                    usage[user_id] = (
-                        "Используется" if devices else
-                        "Не используется" if devices == [] else
-                        "Использование неизвестно"
-                    )
+                    usage[user_id] = "Есть" if devices else "Нет" if devices == [] else "Н/Д"
                 usage_label = usage[user_id]
-                issued, issue = self.issue_button(user_id, index, code)
-                if issued:
-                    issue = ["Выдана ", issue]
                 name = table_button(name, callback_data=f"card:{user_id}:{index}", style="link")
-            link = "—"
+            controls = [name]
             if url and len(url) <= 256:
-                link = table_button("Копировать", copy_text={"text": url})
+                controls.extend(("\n", table_button("Копировать", copy_text={"text": url})))
             elif url:
-                link = table_button("Открыть", url=url)
-            data.append([name, usage_label, link, issue])
+                controls.extend(("\n", table_button("Открыть", url=url)))
+            if user_id:
+                issued, issue = self.issue_button(user_id, index, code)
+                controls.append("\n")
+                if issued:
+                    controls.append("Выдана ")
+                controls.append(issue)
+            data.append([controls, usage_label])
         navigation = []
         if index:
             navigation.append(button("←", f"page:{code}:{index - 1}"))
@@ -455,7 +455,7 @@ class Bot:
             details = (*details, f"Страница {index + 1} из {pages}")
         if not entries:
             return self.screen(chat, "\n".join((title, *details)), rows, message)
-        return self.table(chat, title, ("Подписка", "Использование", "Ссылка", "Выдача"), data, rows, message,
+        return self.table(chat, title, ("Подписка", "HWID"), data, rows, message,
                           details=details, fallback_row_names=True)
 
     def issue_from_list(self, chat, code, page, user_id, issued, message):
@@ -472,7 +472,7 @@ class Bot:
 
     def results(self, chat, title, users, message=None, *, details=(), known_used=False):
         code = secrets.token_hex(6)
-        usage = {user["id"]: "Используется" for user in users} if known_used else {}
+        usage = {user["id"]: "Есть" for user in users} if known_used else {}
         self.views[chat] = (code, title, users, details, usage)
         self.show(chat, code, 0, message)
 

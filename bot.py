@@ -21,14 +21,16 @@ STATUSES = {"ACTIVE": "Активна", "DISABLED": "Отключена", "LIMIT
 ACCOUNT_ACTIONS = {"disable": "деактивировать", "enable": "активировать", "delete": "удалить"}
 MENU_KEYS = (
     (("Создать одну", "count:1"), ("Своё количество", "custom")),
-    (("Активные", "active"), ("Все", "all"), ("Используемые", "used")),
+    (("Готовые", "active"), ("Все", "all"), ("Используемые", "used")),
 )
 MENU_ACTIONS = {label: action for row in MENU_KEYS for label, action in row}
+MENU_ACTIONS["Активные"] = "active"
 LIST_TITLES = {
-    "active": "Активные подписки",
+    "active": "Готовые подписки",
     "all": "Все подписки",
     "used": "Используемые подписки",
 }
+ISSUE_FILTERS = {"all": "Все", "issued": "Выданные", "unissued": "Невыданные"}
 LOG = logging.getLogger("halqmak")
 
 
@@ -186,16 +188,13 @@ class Bot:
             [button("Создать", f"create:{code}", "success"), button("Отмена", "cancel")],
         ], message)
 
-    def issue_button(self, user_id, page, code=""):
-        issued = self.db.execute(
-            "SELECT 1 FROM issued_subscriptions WHERE user_id = ?", (user_id,)
-        ).fetchone() is not None
+    def issue_button(self, user_id, page, issued, code=""):
         if code:
             label = "✕" if issued else "✓"
         else:
             label = "Отменить выдачу" if issued else "Выдана"
         action = f"issue:{int(not issued)}:{user_id}:{page}:{code}"
-        return issued, table_button(label, callback_data=action)
+        return table_button(label, callback_data=action)
 
     def set_issued(self, user_id, issued):
         with self.db:
@@ -204,30 +203,49 @@ class Bot:
             else:
                 self.db.execute("DELETE FROM issued_subscriptions WHERE user_id = ?", (user_id,))
 
-    def show(self, chat, code, index, message=None):
+    def filtered_users(self, users, issue_filter):
+        issued_ids = {row[0] for row in self.db.execute("SELECT user_id FROM issued_subscriptions")}
+        if issue_filter != "all":
+            users = [user for user in users if (user.get("id") in issued_ids) == (issue_filter == "issued")]
+        return users, issued_ids
+
+    def device_status(self, user_id, usage):
+        if not user_id:
+            return "Н/Д"
+        if user_id not in usage:
+            devices = self.panel.devices(user_id)
+            usage[user_id] = "Есть" if devices else "Нет" if devices == [] else "Н/Д"
+        return usage[user_id]
+
+    def show(self, chat, code, index, message=None, *, issue_filter=None):
         current = self.views.get(chat)
         if current is None or code != current[0]:
             return self.screen(chat, "Список устарел. Откройте его заново.", message=message)
-        _, title, users, details, usage = current
+        _, title, all_users, details, usage, selected = current
+        if issue_filter is not None:
+            selected = issue_filter
+            self.views[chat] = (*current[:5], selected)
+        users, issued_ids = self.filtered_users(all_users, selected)
         pages = max(1, (len(users) + PAGE_SIZE - 1) // PAGE_SIZE)
-        if not 0 <= index < pages:
+        if index < 0:
             return
-        rows = []
+        index = min(index, pages - 1)
+        rows = [[button(f"✓ {label}" if key == selected else label, f"issuedfilter:{code}:{key}")
+                 for key, label in ISSUE_FILTERS.items()]]
+        if selected != "all":
+            details = (*details, f"По фильтру: {len(users)}")
         entries = users[index * PAGE_SIZE:(index + 1) * PAGE_SIZE]
         data = []
         for user in entries:
             url = subscription(user)
             user_id = user.get("id")
             name = user["username"]
-            usage_label = "Н/Д"
+            usage_label = self.device_status(user_id, usage)
             issue = "—"
             if user_id:
-                if user_id not in usage:
-                    devices = self.panel.devices(user_id)
-                    usage[user_id] = "Есть" if devices else "Нет" if devices == [] else "Н/Д"
-                usage_label = usage[user_id]
                 name = table_button(name, callback_data=f"card:{user_id}:{index}", style="link")
-                _, issue = self.issue_button(user_id, index, code)
+                issued = user_id in issued_ids
+                issue = ["Выдано" if issued else "Не выдано", self.issue_button(user_id, index, issued, code)]
             link = "—"
             if url and len(url) <= 256:
                 link = table_button("📄", copy_text={"text": url})
@@ -247,15 +265,14 @@ class Bot:
             details = (*details, f"Страница {index + 1} из {pages}")
         if not entries:
             return self.screen(chat, "\n".join((title, *details)), rows, message)
-        return self.table(chat, title, ("Подписка", "HWID", "Ссылка", "Выдача"), data, rows, message,
+        return self.table(chat, title, ("Подписка", "ID", "Ссылка", "Выдача"), data, rows, message,
                           details=details, fallback_row_names=True)
 
     def issue_from_list(self, chat, code, page, user_id, issued, message):
         current = self.views.get(chat)
         if current is None or current[0] != code:
             return self.screen(chat, "Список устарел. Откройте его заново.", message=message)
-        entries = current[2][page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
-        if page < 0 or not any(user.get("id") == user_id for user in entries):
+        if page < 0 or not any(user.get("id") == user_id for user in current[2]):
             return
         if self.panel.user(user_id) is None:
             return self.screen(chat, "Подписка недоступна.", message=message)
@@ -265,17 +282,25 @@ class Bot:
     def results(self, chat, title, users, message=None, *, details=(), known_used=False):
         code = secrets.token_hex(6)
         usage = {user["id"]: "Есть" for user in users} if known_used else {}
-        self.views[chat] = (code, title, users, details, usage)
+        self.views[chat] = (code, title, users, details, usage, "all")
         self.show(chat, code, 0, message)
 
     def export(self, chat, code):
         current = self.views.get(chat)
         if current is None or current[0] != code:
             return self.screen(chat, "Список устарел. Откройте его заново.")
+        users, issued_ids = self.filtered_users(current[2], current[5])
+        if not users:
+            return self.screen(chat, "По выбранному фильтру нет подписок.")
         buffer = io.StringIO(newline="")
-        writer = csv.writer(buffer)
-        writer.writerow(["username", "subscription_url"])
-        writer.writerows((user["username"], subscription(user)) for user in current[2])
+        writer = csv.writer(buffer, delimiter=";")
+        writer.writerow(["Подписка", "Ссылка", "ID", "Выдача"])
+        for user in users:
+            user_id = user.get("id")
+            writer.writerow([
+                user["username"], subscription(user), self.device_status(user_id, current[4]),
+                "Выдано" if user_id in issued_ids else "Не выдано",
+            ])
         self.telegram.call("POST", "/sendDocument",
                            data={"chat_id": str(chat), "protect_content": "true"},
                            files={"document": ("subscriptions.csv", buffer.getvalue().encode("utf-8-sig"), "text/csv")})
@@ -283,9 +308,7 @@ class Bot:
     def back_to_list(self, chat, page):
         current = self.views.get(chat)
         if current:
-            code, _, users, _, _ = current
-            last = max(0, (len(users) - 1) // PAGE_SIZE)
-            return button("← К списку", f"page:{code}:{min(page, last)}")
+            return button("← К списку", f"page:{current[0]}:{page}")
         return button("Все подписки", "all")
 
     def card(self, chat, user_id, page, message, *, issued=None, details=()):
@@ -299,7 +322,10 @@ class Bot:
                                [[self.back_to_list(chat, page)]], message)
         if issued is not None:
             self.set_issued(user_id, issued)
-        is_issued, issue = self.issue_button(user_id, page)
+        is_issued = self.db.execute(
+            "SELECT 1 FROM issued_subscriptions WHERE user_id = ?", (user_id,)
+        ).fetchone() is not None
+        issue = self.issue_button(user_id, page, is_issued)
         usage = user.get("userTraffic") or user
         devices = self.panel.devices(user_id)
         squads = ", ".join(squad["name"] for squad in user.get("activeInternalSquads", []))
@@ -335,12 +361,12 @@ class Bot:
                 )
                 for device in devices[:100]
             ]
-            caption = f"Устройства HWID · {len(devices)}"
+            caption = f"Зарегистрированные устройства · {len(devices)}"
             if len(devices) > len(device_rows):
                 caption += f" · показано {len(device_rows)}"
             extra_tables.append((caption, ("Модель", "Платформа / ОС"), device_rows))
         else:
-            data.append(("Устройства HWID", "Нет устройств" if devices == [] else "Данные недоступны"))
+            data.append(("Зарегистрированные устройства", "Нет устройств" if devices == [] else "Данные недоступны"))
         rows = []
         status_action = "enable" if user.get("status") == "DISABLED" else "disable"
         rows.append([button(ACCOUNT_ACTIONS[status_action].capitalize(),
@@ -511,6 +537,11 @@ class Bot:
             return self.show(chat, code, int(index), message_id)
         if action.startswith("csv:"):
             return self.export(chat, action.split(":")[1])
+        if action.startswith("issuedfilter:"):
+            _, code, issue_filter = action.split(":")
+            if issue_filter in ISSUE_FILTERS:
+                self.actions.pop(chat, None)
+                return self.show(chat, code, 0, message_id, issue_filter=issue_filter)
         if action.startswith("issue:"):
             _, state, user_id, page, code = action.split(":")
             if state not in {"0", "1"}:
@@ -554,8 +585,8 @@ class Bot:
                     chat = (envelope.get("message") or {}).get("chat", {}).get("id")
                     if chat in self.admins:
                         try:
-                            self.screen(chat, "Не удалось завершить операцию. Проверьте активные подписки.",
-                                        [[button("Активные подписки", "active")]])
+                            self.screen(chat, "Не удалось завершить операцию. Проверьте готовые подписки.",
+                                        [[button("Готовые подписки", "active")]])
                         except ApiError:
                             pass
 

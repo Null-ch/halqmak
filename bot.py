@@ -42,11 +42,28 @@ class Bot:
         self.max_batch = max_batch
         self.db = db
         self.db.execute("CREATE TABLE IF NOT EXISTS issued_subscriptions (user_id INTEGER PRIMARY KEY)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS bot_migrations (name TEXT PRIMARY KEY)")
         self.confirmations = {}
         self.squad_choices = {}
         self.inputs = {}
         self.actions = {}
         self.views = {}
+
+    def mark_existing_subscriptions_issued(self):
+        migration = ("mark_existing_subscriptions_issued",)
+        if self.db.execute("SELECT 1 FROM bot_migrations WHERE name = ?", migration).fetchone():
+            return
+
+        # Fetch the complete snapshot before writing, so a failed panel page leaves no partial import.
+        existing = [(user["id"],) for user in self.panel.users(active_only=False)]
+        if any(type(user_id) is not int or user_id <= 0 for (user_id,) in existing):
+            raise ValueError("Панель вернула некорректный ID подписки.")
+        with self.db:
+            marker = self.db.execute("INSERT OR IGNORE INTO bot_migrations VALUES (?)", migration)
+            if not marker.rowcount:
+                return
+            result = self.db.executemany("INSERT OR IGNORE INTO issued_subscriptions VALUES (?)", existing)
+        LOG.info("Marked %d existing subscriptions as issued", result.rowcount)
 
     def call(self, method, request_timeout=15, **payload):
         data = self.telegram.call("POST", "/" + method, json=payload, timeout=request_timeout)
@@ -608,7 +625,9 @@ def main():
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(db_path)
     try:
-        Bot(telegram, panel, admins, max_batch, db).run()
+        bot = Bot(telegram, panel, admins, max_batch, db)
+        bot.mark_existing_subscriptions_issued()
+        bot.run()
     finally:
         db.close()
 

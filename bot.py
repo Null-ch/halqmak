@@ -3,8 +3,10 @@ import io
 import logging
 import os
 import secrets
+import sqlite3
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
@@ -13,6 +15,7 @@ from dotenv import load_dotenv
 
 PAGE_SIZE = 8
 STATUSES = {"ACTIVE": "Активна", "DISABLED": "Отключена", "LIMITED": "Лимит исчерпан", "EXPIRED": "Истекла"}
+ACCOUNT_ACTIONS = {"disable": "деактивировать", "enable": "активировать", "delete": "удалить"}
 MENU_KEYS = (
     (("Создать одну", "count:1"), ("Своё количество", "custom")),
     (("Активные", "active"), ("Все", "all"), ("Используемые", "used")),
@@ -187,6 +190,9 @@ class Panel:
         if action == "disable":
             if user.get("status") != "DISABLED":
                 self.call("POST", f"/users/{user_id}/actions/disable")
+        elif action == "enable":
+            if user.get("status") == "DISABLED":
+                self.call("POST", f"/users/{user_id}/actions/enable")
         elif action == "delete":
             result = self.call("DELETE", f"/users/{user_id}")
             if result.get("isDeleted") is False:
@@ -229,11 +235,13 @@ def traffic(value):
 
 
 class Bot:
-    def __init__(self, telegram, panel, admins, max_batch):
+    def __init__(self, telegram, panel, admins, max_batch, db):
         self.telegram = telegram
         self.panel = panel
         self.admins = admins
         self.max_batch = max_batch
+        self.db = db
+        self.db.execute("CREATE TABLE IF NOT EXISTS issued_subscriptions (user_id INTEGER PRIMARY KEY)")
         self.confirmations = {}
         self.squad_choices = {}
         self.inputs = {}
@@ -380,6 +388,21 @@ class Bot:
             [button("Создать", f"create:{code}", "success"), button("Отмена", "cancel")],
         ], message)
 
+    def issue_button(self, user_id, page, code=""):
+        issued = self.db.execute(
+            "SELECT 1 FROM issued_subscriptions WHERE user_id = ?", (user_id,)
+        ).fetchone() is not None
+        label = "Отменить выдачу" if issued else "Выдана"
+        action = f"issue:{int(not issued)}:{user_id}:{page}:{code}"
+        return issued, table_button(label, callback_data=action)
+
+    def set_issued(self, user_id, issued):
+        with self.db:
+            if issued:
+                self.db.execute("INSERT OR IGNORE INTO issued_subscriptions VALUES (?)", (user_id,))
+            else:
+                self.db.execute("DELETE FROM issued_subscriptions WHERE user_id = ?", (user_id,))
+
     def show(self, chat, code, index, message=None):
         current = self.views.get(chat)
         if current is None or code != current[0]:
@@ -395,14 +418,18 @@ class Bot:
             url = subscription(user)
             user_id = user.get("id")
             name = user["username"]
+            issue = "—"
             if user_id:
+                issued, issue = self.issue_button(user_id, index, code)
+                if issued:
+                    name += " · Выдана"
                 name = table_button(name, callback_data=f"card:{user_id}:{index}", style="link")
             link = "—"
             if url and len(url) <= 256:
                 link = table_button("Копировать", copy_text={"text": url})
             elif url:
                 link = table_button("Открыть", url=url)
-            data.append([name, link])
+            data.append([name, link, issue])
         navigation = []
         if index:
             navigation.append(button("←", f"page:{code}:{index - 1}"))
@@ -416,7 +443,19 @@ class Bot:
             details = (*details, f"Страница {index + 1} из {pages}")
         if not entries:
             return self.screen(chat, "\n".join((title, *details)), rows, message)
-        return self.table(chat, title, ("Подписка", "Ссылка"), data, rows, message, details=details)
+        return self.table(chat, title, ("Подписка", "Ссылка", "Выдача"), data, rows, message, details=details)
+
+    def issue_from_list(self, chat, code, page, user_id, issued, message):
+        current = self.views.get(chat)
+        if current is None or current[0] != code:
+            return self.screen(chat, "Список устарел. Откройте его заново.", message=message)
+        entries = current[2][page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        if page < 0 or not any(user.get("id") == user_id for user in entries):
+            return
+        if self.panel.user(user_id) is None:
+            return self.screen(chat, "Подписка недоступна.", message=message)
+        self.set_issued(user_id, issued)
+        return self.show(chat, code, page, message)
 
     def results(self, chat, title, users, message=None, *, details=()):
         code = secrets.token_hex(6)
@@ -443,15 +482,18 @@ class Bot:
             return button("← К списку", f"page:{code}:{min(page, last)}")
         return button("Все подписки", "all")
 
-    def card(self, chat, user_id, page, message):
+    def card(self, chat, user_id, page, message, *, issued=None, details=()):
         self.squad_choices.pop(chat, None)
         self.inputs.pop(chat, None)
         self.confirmations.pop(chat, None)
         self.actions.pop(chat, None)
         user = self.panel.user(user_id)
         if user is None:
-            return self.screen(chat, "Подписка недоступна.",
+            return self.screen(chat, "\n".join((*details, "Подписка недоступна.")),
                                [[self.back_to_list(chat, page)]], message)
+        if issued is not None:
+            self.set_issued(user_id, issued)
+        is_issued, issue = self.issue_button(user_id, page)
         usage = user.get("userTraffic") or user
         devices = self.panel.devices(user_id)
         squads = ", ".join(squad["name"] for squad in user.get("activeInternalSquads", []))
@@ -459,6 +501,7 @@ class Bot:
         data = [
             ("ID", user_id),
             ("Статус", STATUSES.get(user.get("status"), "—")),
+            ("Выдача", "Выдана" if is_issued else "Не выдана"),
             ("Создана", utc_date(user.get("createdAt"))),
             ("Действует до", utc_date(user.get("expireAt"))),
             ("Первое подключение", utc_date(usage.get("firstConnectedAt"))),
@@ -472,8 +515,10 @@ class Bot:
         url = subscription(user)
         if url:
             data.append(("Подписка", table_button("Открыть", url=url)))
-            if len(url) <= 256:
-                data.append(("", table_button("Копировать", copy_text={"text": url})))
+        controls = [issue]
+        if url and len(url) <= 256:
+            controls.insert(0, table_button("Копировать", copy_text={"text": url}))
+        data.append(("", controls))
         extra_tables = []
         if devices:
             device_rows = [
@@ -491,12 +536,13 @@ class Bot:
         else:
             data.append(("Устройства HWID", "Нет устройств" if devices == [] else "Данные недоступны"))
         rows = []
-        if user.get("status") != "DISABLED":
-            rows.append([button("Деактивировать", f"action:disable:{user_id}:{page}")])
+        status_action = "enable" if user.get("status") == "DISABLED" else "disable"
+        rows.append([button(ACCOUNT_ACTIONS[status_action].capitalize(),
+                            f"action:{status_action}:{user_id}:{page}")])
         rows.append([button("Удалить", f"action:delete:{user_id}:{page}", "danger")])
         rows.append([self.back_to_list(chat, page)])
         return self.table(chat, user["username"], ("Поле", "Значение"), data, rows, message,
-                          extra_tables=extra_tables)
+                          details=details, extra_tables=extra_tables)
 
     def confirm_action(self, chat, action, user_id, page, message):
         self.squad_choices.pop(chat, None)
@@ -509,7 +555,7 @@ class Bot:
                                [[self.back_to_list(chat, page)]], message)
         token = secrets.token_hex(8)
         self.actions[chat] = (token, action, user_id, page, False)
-        verb = "Удалить" if action == "delete" else "Деактивировать"
+        verb = ACCOUNT_ACTIONS[action].capitalize()
         return self.screen(chat, f"{verb} подписку {user['username']} (ID {user_id})?", [
             [button("Продолжить", f"verify:{token}"),
              button("Отмена", f"card:{user_id}:{page}")],
@@ -527,12 +573,12 @@ class Bot:
                                [[self.back_to_list(chat, page)]], message)
         final_token = secrets.token_hex(8)
         self.actions[chat] = (final_token, action, user_id, page, True)
-        verb = "удалить" if action == "delete" else "деактивировать"
+        verb = ACCOUNT_ACTIONS[action]
         text = f"Вы точно хотите {verb} подписку {user['username']} (ID {user_id})?"
         if action == "delete":
             text += "\nУдаление нельзя отменить."
         return self.screen(chat, text, [
-            [button(f"Да, {verb}", f"apply:{final_token}", "danger"),
+            [button(f"Да, {verb}", f"apply:{final_token}", "success" if action == "enable" else "danger"),
              button("Отмена", f"card:{user_id}:{page}")],
         ], message)
 
@@ -546,18 +592,18 @@ class Bot:
             user = self.panel.change(user_id, action)
         except ApiError as error:
             LOG.warning("Account action %s failed for ID %s (%s)", action, user_id, error)
-            return self.screen(chat, "Панель не подтвердила операцию. Обновите карточку.", [
-                [button("Карточка", f"card:{user_id}:{page}")],
-            ], message)
+            return self.card(chat, user_id, page, message,
+                             details=("Панель не подтвердила операцию.",))
         # Other administrators may have the same subscription in their cached lists.
         self.views.clear()
         if user is None:
             text = "Подписка недоступна."
-        elif action == "disable":
-            text = f"Подписка {user['username']} деактивирована."
-        else:
+        elif action == "delete":
+            self.set_issued(user_id, False)
             text = f"Подписка {user['username']} удалена."
-        return self.screen(chat, text, message=message)
+        else:
+            return self.card(chat, user_id, page, message)
+        return self.screen(chat, text, [[self.back_to_list(chat, page)]], message)
 
     def create(self, chat, code, message):
         pending = self.confirmations.get(chat)
@@ -659,12 +705,20 @@ class Bot:
             return self.show(chat, code, int(index), message_id)
         if action.startswith("csv:"):
             return self.export(chat, action.split(":")[1])
+        if action.startswith("issue:"):
+            _, state, user_id, page, code = action.split(":")
+            if state not in {"0", "1"}:
+                return
+            user_id, page, issued = int(user_id), int(page), state == "1"
+            if code:
+                return self.issue_from_list(chat, code, page, user_id, issued, message_id)
+            return self.card(chat, user_id, page, message_id, issued=issued)
         if action.startswith("card:"):
             _, user_id, page = action.split(":")
             return self.card(chat, int(user_id), int(page), message_id)
         if action.startswith("action:"):
             _, operation, user_id, page = action.split(":")
-            if operation in {"disable", "delete"}:
+            if operation in ACCOUNT_ACTIONS:
                 return self.confirm_action(chat, operation, int(user_id), int(page), message_id)
         if action.startswith("verify:"):
             return self.verify_action(chat, action.split(":")[1], message_id)
@@ -688,7 +742,7 @@ class Bot:
                 offset = update["update_id"] + 1
                 try:
                     self.dispatch(update)
-                except (ApiError, KeyError, ValueError, TypeError) as error:
+                except (ApiError, KeyError, ValueError, TypeError, sqlite3.Error) as error:
                     LOG.warning("Update failed (%s)", error if isinstance(error, ApiError) else type(error).__name__)
                     envelope = update.get("callback_query") or update
                     chat = (envelope.get("message") or {}).get("chat", {}).get("id")
@@ -713,7 +767,13 @@ def main():
     if datetime.fromisoformat(expiry.replace("Z", "+00:00")) <= datetime.now(timezone.utc):
         raise ValueError("REM_EXPIRE_AT должна быть будущей датой с часовым поясом.")
     panel = Panel(Api("Remnawave", os.environ["REM_BASE_URL"], os.environ["REM_API_TOKEN"]), expiry)
-    Bot(telegram, panel, admins, max_batch).run()
+    db_path = Path(os.getenv("HALQMAK_DB_PATH", ".halqmak/subscriptions.sqlite3"))
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(db_path)
+    try:
+        Bot(telegram, panel, admins, max_batch, db).run()
+    finally:
+        db.close()
 
 
 if __name__ == "__main__":

@@ -8,6 +8,9 @@ User=halqmak
 Group=halqmak
 WorkingDirectory=/opt/halqmak
 EnvironmentFile=/opt/halqmak/.env
+StateDirectory=halqmak
+StateDirectoryMode=0700
+Environment=HALQMAK_DB_PATH=/var/lib/halqmak/subscriptions.sqlite3
 ExecStart=/opt/halqmak/.venv/bin/python /opt/halqmak/bot.py
 Restart=on-failure
 RestartSec=5

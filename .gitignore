@@ -2,3 +2,4 @@
 .env.deploy
 __pycache__/
 .venv/
+.halqmak/

@@ -6,6 +6,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY bot.py .
+RUN install -d -o 10001 -g 10001 -m 0700 /app/.halqmak
 
 USER 10001:10001
 CMD ["python", "bot.py"]

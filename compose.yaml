@@ -4,7 +4,12 @@ services:
     env_file: .env
     restart: unless-stopped
     read_only: true
+    volumes:
+      - bot_data:/app/.halqmak
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+
+volumes:
+  bot_data:

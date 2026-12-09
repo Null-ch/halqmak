@@ -265,7 +265,8 @@ class Bot:
             return self.call("editMessageText", message_id=message, **payload)
         return self.call("sendMessage", protect_content=True, **payload)
 
-    def table(self, chat, title, headers, data, rows, message=None, *, details=(), extra_tables=()):
+    def table(self, chat, title, headers, data, rows, message=None, *,
+              details=(), extra_tables=(), fallback_row_names=False):
         tables = (("", headers, data), *extra_tables)
         blocks = [{"type": "heading", "text": title, "size": 3}]
         blocks.extend({"type": "paragraph", "text": detail} for detail in details)
@@ -297,7 +298,9 @@ class Bot:
                             del fallback["style"]
                         buttons.append(fallback)
                     elif str(part).strip() and part != "—":
-                        labels.append(str(part))
+                        labels.append(str(part).strip())
+            if fallback_row_names and isinstance(row[0], dict):
+                labels.insert(0, row[0]["button"]["text"])
             if labels:
                 lines.append(" · ".join(labels))
             if buttons:
@@ -419,6 +422,7 @@ class Bot:
             user_id = user.get("id")
             name = user["username"]
             issue = "—"
+            usage_label = "Использование неизвестно"
             if user_id:
                 if user_id not in usage:
                     devices = self.panel.devices(user_id)
@@ -427,17 +431,17 @@ class Bot:
                         "Не используется" if devices == [] else
                         "Использование неизвестно"
                     )
-                name += f" · {usage[user_id]}"
+                usage_label = usage[user_id]
                 issued, issue = self.issue_button(user_id, index, code)
                 if issued:
-                    name += " · Выдана"
+                    issue = ["Выдана ", issue]
                 name = table_button(name, callback_data=f"card:{user_id}:{index}", style="link")
             link = "—"
             if url and len(url) <= 256:
                 link = table_button("Копировать", copy_text={"text": url})
             elif url:
                 link = table_button("Открыть", url=url)
-            data.append([name, link, issue])
+            data.append([name, usage_label, link, issue])
         navigation = []
         if index:
             navigation.append(button("←", f"page:{code}:{index - 1}"))
@@ -451,7 +455,8 @@ class Bot:
             details = (*details, f"Страница {index + 1} из {pages}")
         if not entries:
             return self.screen(chat, "\n".join((title, *details)), rows, message)
-        return self.table(chat, title, ("Подписка", "Ссылка", "Выдача"), data, rows, message, details=details)
+        return self.table(chat, title, ("Подписка", "Использование", "Ссылка", "Выдача"), data, rows, message,
+                          details=details, fallback_row_names=True)
 
     def issue_from_list(self, chat, code, page, user_id, issued, message):
         current = self.views.get(chat)

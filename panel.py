@@ -19,7 +19,7 @@ class Panel:
     def squads(self):
         return self.call("GET", "/internal-squads")["internalSquads"]
 
-    def create(self, username, squad):
+    def create(self, username, squad, squad_name):
         try:
             user = self.call("POST", "/users", json={
                 "username": username,
@@ -28,6 +28,7 @@ class Panel:
                 "trafficLimitBytes": 0,
                 "trafficLimitStrategy": "NO_RESET",
                 "activeInternalSquads": [squad],
+                "tag": squad_name.upper(),
             })
         except ApiError as error:
             if error.status is not None and error.status < 500 and error.status != 409:
@@ -39,14 +40,14 @@ class Panel:
                 raise error from None
             if user.get("username") != username:
                 raise error
-        return self.rename_to_id(user)
+        return self.rename_to_id(user, squad_name.lower())
 
-    def rename_to_id(self, user):
+    def rename_to_id(self, user, prefix):
         user_id = user.get("id")
         if type(user_id) is not int or user_id <= 0:
             LOG.warning("Panel did not return a numeric ID for %s", user["username"])
             return user
-        username = f"go_{user_id}"
+        username = f"{prefix}_{user_id}"
         try:
             updated = self.call("PATCH", "/users", json={"id": user_id, "username": username})
         except ApiError as error:

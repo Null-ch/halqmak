@@ -181,7 +181,7 @@ class Bot:
         self.inputs.pop(chat, None)
         self.actions.pop(chat, None)
         code = secrets.token_hex(8)
-        self.confirmations[chat] = (code, count, squad)
+        self.confirmations[chat] = (code, count, squad, name)
         self.screen(chat, f"Создать учётные записи: {count}\nСквад: {name}\nСрок в панели: до {self.panel.expiry[:10]}", [
             [button("Создать", f"create:{code}", "success"), button("Отмена", "cancel")],
         ], message)
@@ -416,14 +416,14 @@ class Bot:
         if pending is None or pending[0] != code:
             return self.screen(chat, "Подтверждение устарело.", message=message)
         del self.confirmations[chat]
-        _, count, squad = pending
+        _, count, squad, name = pending
         self.screen(chat, f"Создаю учётные записи: 0 из {count}", message=message)
         users, failures = [], []
         last_update = time.monotonic()
         for index in range(1, count + 1):
-            username = f"go_{code}_{index:03d}"
+            username = f"{name.lower()}_{code}_{index:03d}"
             try:
-                users.append(self.panel.create(username, squad))
+                users.append(self.panel.create(username, squad, name))
             except ApiError as error:
                 failures.append(username)
                 LOG.warning("Creation failed for %s (%s)", username, error)

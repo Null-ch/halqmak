@@ -325,9 +325,11 @@ class Bot:
         self.confirmations.pop(chat, None)
         self.squad_choices.pop(chat, None)
         squads = sorted(self.panel.squads(), key=lambda squad: squad["name"].casefold())
-        options = [(squad["uuid"], squad["name"]) for squad in squads]
         if action in LIST_TITLES:
-            options.insert(0, (None, "Все сквады"))
+            squads = [squad for squad in squads if squad["name"].casefold() in {"flow", "usa"}]
+            if not squads:
+                return self.screen(chat, "В панели нет сквадов Flow и USA.", message=message)
+        options = [(squad["uuid"], squad["name"]) for squad in squads]
         if not options:
             return self.screen(chat, "В панели нет внутренних сквадов.", message=message)
         code = secrets.token_hex(8)

@@ -377,7 +377,7 @@ class Bot:
                 return self.screen(chat, "Не удалось получить данные об устройствах из панели.",
                                    [[button("Повторить выбор", "used")]], message)
         return self.results(chat, f"{LIST_TITLES[action]}: {len(users)}", users, message,
-                            details=(f"Сквад: {name}",))
+                            details=(f"Сквад: {name}",), known_used=action == "used")
 
     def confirm(self, chat, count, squad, name, message=None):
         self.inputs.pop(chat, None)
@@ -407,7 +407,7 @@ class Bot:
         current = self.views.get(chat)
         if current is None or code != current[0]:
             return self.screen(chat, "Список устарел. Откройте его заново.", message=message)
-        _, title, users, details = current
+        _, title, users, details, usage = current
         pages = max(1, (len(users) + PAGE_SIZE - 1) // PAGE_SIZE)
         if not 0 <= index < pages:
             return
@@ -420,6 +420,14 @@ class Bot:
             name = user["username"]
             issue = "—"
             if user_id:
+                if user_id not in usage:
+                    devices = self.panel.devices(user_id)
+                    usage[user_id] = (
+                        "Используется" if devices else
+                        "Не используется" if devices == [] else
+                        "Использование неизвестно"
+                    )
+                name += f" · {usage[user_id]}"
                 issued, issue = self.issue_button(user_id, index, code)
                 if issued:
                     name += " · Выдана"
@@ -457,9 +465,10 @@ class Bot:
         self.set_issued(user_id, issued)
         return self.show(chat, code, page, message)
 
-    def results(self, chat, title, users, message=None, *, details=()):
+    def results(self, chat, title, users, message=None, *, details=(), known_used=False):
         code = secrets.token_hex(6)
-        self.views[chat] = (code, title, users, details)
+        usage = {user["id"]: "Используется" for user in users} if known_used else {}
+        self.views[chat] = (code, title, users, details, usage)
         self.show(chat, code, 0, message)
 
     def export(self, chat, code):
@@ -477,7 +486,7 @@ class Bot:
     def back_to_list(self, chat, page):
         current = self.views.get(chat)
         if current:
-            code, _, users, _ = current
+            code, _, users, _, _ = current
             last = max(0, (len(users) - 1) // PAGE_SIZE)
             return button("← К списку", f"page:{code}:{min(page, last)}")
         return button("Все подписки", "all")

@@ -11,15 +11,18 @@ import requests
 from dotenv import load_dotenv
 
 
-TAG = "GO"
 PAGE_SIZE = 8
 STATUSES = {"ACTIVE": "Активна", "DISABLED": "Отключена", "LIMITED": "Лимит исчерпан", "EXPIRED": "Истекла"}
 MENU_KEYS = (
-    (("Создать одну", "count:1"), ("Создать 20", "count:20")),
-    (("Своё количество", "custom"),),
-    (("Активные GO", "active"), ("Все GO", "all")),
+    (("Создать одну", "count:1"), ("Своё количество", "custom")),
+    (("Активные", "active"), ("Все", "all"), ("Используемые", "used")),
 )
 MENU_ACTIONS = {label: action for row in MENU_KEYS for label, action in row}
+LIST_TITLES = {
+    "active": "Активные подписки",
+    "all": "Все подписки",
+    "used": "Используемые подписки",
+}
 LOG = logging.getLogger("halqmak")
 
 
@@ -62,19 +65,14 @@ class Panel:
         result = self.api.call(method, path, **kwargs)
         return result.get("response", result)
 
-    def squad(self):
-        squads = self.call("GET", "/internal-squads")["internalSquads"]
-        matches = [squad["uuid"] for squad in squads if squad["name"] == TAG]
-        if len(matches) != 1:
-            raise ValueError("В панели должен быть ровно один внутренний сквад GO.")
-        return matches[0]
+    def squads(self):
+        return self.call("GET", "/internal-squads")["internalSquads"]
 
     def create(self, username, squad):
         try:
             user = self.call("POST", "/users", json={
                 "username": username,
                 "status": "ACTIVE",
-                "tag": TAG,
                 "expireAt": self.expiry,
                 "trafficLimitBytes": 0,
                 "trafficLimitStrategy": "NO_RESET",
@@ -88,7 +86,7 @@ class Panel:
                 user = self.call("GET", f"/users/by-username/{username}")
             except ApiError:
                 raise error from None
-            if user.get("username") != username or user.get("tag") != TAG:
+            if user.get("username") != username:
                 raise error
         return self.rename_to_id(user)
 
@@ -110,14 +108,16 @@ class Panel:
             return {**user, **updated}
         return user
 
-    def users(self, active_only=True):
+    def users(self, active_only=True, squad=None):
         start = 0
         now = datetime.now(timezone.utc)
         while True:
             page = self.call("GET", "/users", params={"start": start, "size": 250})
             users = page["users"]
             for user in users:
-                if user.get("tag") != TAG:
+                if squad is not None and not any(
+                    entry.get("uuid") == squad for entry in user.get("activeInternalSquads") or []
+                ):
                     continue
                 if active_only:
                     expires = datetime.fromisoformat(user["expireAt"].replace("Z", "+00:00"))
@@ -128,14 +128,14 @@ class Panel:
             if not users or start >= page["total"]:
                 return
 
-    def go_user(self, user_id):
+    def user(self, user_id):
         try:
             user = self.call("GET", f"/users/{user_id}")
         except ApiError as error:
             if error.status == 404:
                 return None
             raise
-        return user if user.get("id") == user_id and user.get("tag") == TAG else None
+        return user if user.get("id") == user_id else None
 
     def devices(self, user_id):
         try:
@@ -145,6 +145,35 @@ class Panel:
             return None
         return result.get("devices")
 
+    def used_users(self, users):
+        remaining = {user["id"] for user in users}
+        used = set()
+        start = 0
+        while remaining:
+            try:
+                page = self.call("GET", "/hwid/devices", params={"start": start, "size": 250})
+            except ApiError as error:
+                if error.status not in {403, 404, 405}:
+                    raise
+                # Older panels or scoped tokens may only support lookup by user.
+                for user_id in remaining:
+                    devices = self.devices(user_id)
+                    if devices is None:
+                        raise error
+                    if devices:
+                        used.add(user_id)
+                break
+            devices = page["devices"]
+            for device in devices:
+                user_id = device["userId"]
+                if user_id in remaining:
+                    used.add(user_id)
+                    remaining.remove(user_id)
+            start += len(devices)
+            if not devices or start >= page["total"]:
+                break
+        return [user for user in users if user["id"] in used]
+
     def external_squad(self, uuid):
         try:
             return self.call("GET", f"/external-squads/{uuid}").get("name") or uuid
@@ -152,7 +181,7 @@ class Panel:
             return uuid
 
     def change(self, user_id, action):
-        user = self.go_user(user_id)
+        user = self.user(user_id)
         if user is None:
             return None
         if action == "disable":
@@ -206,6 +235,7 @@ class Bot:
         self.admins = admins
         self.max_batch = max_batch
         self.confirmations = {}
+        self.squad_choices = {}
         self.inputs = {}
         self.actions = {}
         self.views = {}
@@ -270,19 +300,83 @@ class Bot:
         self.inputs.pop(chat, None)
         self.actions.pop(chat, None)
         self.confirmations.pop(chat, None)
-        return self.call("sendMessage", chat_id=chat, text="Управление подписками GO",
+        self.squad_choices.pop(chat, None)
+        return self.call("sendMessage", chat_id=chat, text="Управление подписками",
                          protect_content=True, reply_markup={
                              "keyboard": [[{"text": label} for label, _ in row] for row in MENU_KEYS],
                              "resize_keyboard": True,
                              "is_persistent": True,
                          })
 
-    def confirm(self, chat, count, message=None):
+    def choose_squad(self, chat, action, message=None):
+        self.inputs.pop(chat, None)
+        self.actions.pop(chat, None)
+        self.confirmations.pop(chat, None)
+        self.squad_choices.pop(chat, None)
+        squads = sorted(self.panel.squads(), key=lambda squad: squad["name"].casefold())
+        options = [(squad["uuid"], squad["name"]) for squad in squads]
+        if action in LIST_TITLES:
+            options.insert(0, (None, "Все сквады"))
+        if not options:
+            return self.screen(chat, "В панели нет внутренних сквадов.", message=message)
+        code = secrets.token_hex(8)
+        self.squad_choices[chat] = (code, action, options)
+        return self.squad_page(chat, code, 0, message)
+
+    def squad_page(self, chat, code, page, message):
+        pending = self.squad_choices.get(chat)
+        if pending is None or pending[0] != code:
+            return self.screen(chat, "Выбор сквада устарел. Откройте его заново.", message=message)
+        _, action, options = pending
+        start = page * PAGE_SIZE
+        if not 0 <= start < len(options):
+            return
+        rows = [[button(name, f"squad:{code}:{index}")]
+                for index, (_, name) in enumerate(options[start:start + PAGE_SIZE], start)]
+        navigation = []
+        if page:
+            navigation.append(button("←", f"squads:{code}:{page - 1}"))
+        if start + PAGE_SIZE < len(options):
+            navigation.append(button("→", f"squads:{code}:{page + 1}"))
+        if navigation:
+            rows.append(navigation)
+        rows.append([button("Отмена", f"squadcancel:{code}")])
+        title = LIST_TITLES.get(action, "Создание подписок")
+        return self.screen(chat, f"{title}\nВыберите внутренний сквад.", rows, message)
+
+    def select_squad(self, chat, code, index, message):
+        pending = self.squad_choices.get(chat)
+        if pending is None or pending[0] != code:
+            return self.screen(chat, "Выбор сквада устарел. Откройте его заново.", message=message)
+        _, action, options = pending
+        if not 0 <= index < len(options):
+            return
+        del self.squad_choices[chat]
+        squad, name = options[index]
+        if action == "custom":
+            self.inputs[chat] = (squad, name)
+            return self.screen(chat, f"Сквад: {name}\nСколько записей создать? Отправьте число от 1 до {self.max_batch}.",
+                               [[button("Отмена", "cancel")]], message)
+        if action == "count:1":
+            return self.confirm(chat, 1, squad, name, message)
+        self.screen(chat, "Загружаю подписки…", message=message)
+        users = list(self.panel.users(active_only=action == "active", squad=squad))
+        if action == "used":
+            try:
+                users = self.panel.used_users(users)
+            except (ApiError, KeyError) as error:
+                LOG.warning("Could not filter subscriptions by HWID (%s)", error)
+                return self.screen(chat, "Не удалось получить данные об устройствах из панели.",
+                                   [[button("Повторить выбор", "used")]], message)
+        return self.results(chat, f"{LIST_TITLES[action]}: {len(users)}", users, message,
+                            details=(f"Сквад: {name}",))
+
+    def confirm(self, chat, count, squad, name, message=None):
         self.inputs.pop(chat, None)
         self.actions.pop(chat, None)
         code = secrets.token_hex(8)
-        self.confirmations[chat] = (code, count)
-        self.screen(chat, f"Создать учётные записи: {count}\nТег и сквад: GO\nСрок в панели: до {self.panel.expiry[:10]}", [
+        self.confirmations[chat] = (code, count, squad)
+        self.screen(chat, f"Создать учётные записи: {count}\nСквад: {name}\nСрок в панели: до {self.panel.expiry[:10]}", [
             [button("Создать", f"create:{code}", "success"), button("Отмена", "cancel")],
         ], message)
 
@@ -339,7 +433,7 @@ class Bot:
         writer.writerows((user["username"], subscription(user)) for user in current[2])
         self.telegram.call("POST", "/sendDocument",
                            data={"chat_id": str(chat), "protect_content": "true"},
-                           files={"document": ("GO.csv", buffer.getvalue().encode("utf-8-sig"), "text/csv")})
+                           files={"document": ("subscriptions.csv", buffer.getvalue().encode("utf-8-sig"), "text/csv")})
 
     def back_to_list(self, chat, page):
         current = self.views.get(chat)
@@ -347,15 +441,16 @@ class Bot:
             code, _, users, _ = current
             last = max(0, (len(users) - 1) // PAGE_SIZE)
             return button("← К списку", f"page:{code}:{min(page, last)}")
-        return button("Все подписки GO", "all")
+        return button("Все подписки", "all")
 
     def card(self, chat, user_id, page, message):
+        self.squad_choices.pop(chat, None)
         self.inputs.pop(chat, None)
         self.confirmations.pop(chat, None)
         self.actions.pop(chat, None)
-        user = self.panel.go_user(user_id)
+        user = self.panel.user(user_id)
         if user is None:
-            return self.screen(chat, "Подписка GO недоступна.",
+            return self.screen(chat, "Подписка недоступна.",
                                [[self.back_to_list(chat, page)]], message)
         usage = user.get("userTraffic") or user
         devices = self.panel.devices(user_id)
@@ -404,12 +499,13 @@ class Bot:
                           extra_tables=extra_tables)
 
     def confirm_action(self, chat, action, user_id, page, message):
+        self.squad_choices.pop(chat, None)
         self.inputs.pop(chat, None)
         self.confirmations.pop(chat, None)
         self.actions.pop(chat, None)
-        user = self.panel.go_user(user_id)
+        user = self.panel.user(user_id)
         if user is None:
-            return self.screen(chat, "Подписка GO недоступна.",
+            return self.screen(chat, "Подписка недоступна.",
                                [[self.back_to_list(chat, page)]], message)
         token = secrets.token_hex(8)
         self.actions[chat] = (token, action, user_id, page, False)
@@ -425,9 +521,9 @@ class Bot:
             return self.screen(chat, "Подтверждение устарело.", message=message)
         del self.actions[chat]
         _, action, user_id, page, _ = pending
-        user = self.panel.go_user(user_id)
+        user = self.panel.user(user_id)
         if user is None:
-            return self.screen(chat, "Подписка GO недоступна.",
+            return self.screen(chat, "Подписка недоступна.",
                                [[self.back_to_list(chat, page)]], message)
         final_token = secrets.token_hex(8)
         self.actions[chat] = (final_token, action, user_id, page, True)
@@ -456,7 +552,7 @@ class Bot:
         # Other administrators may have the same subscription in their cached lists.
         self.views.clear()
         if user is None:
-            text = "Подписка GO недоступна."
+            text = "Подписка недоступна."
         elif action == "disable":
             text = f"Подписка {user['username']} деактивирована."
         else:
@@ -468,8 +564,7 @@ class Bot:
         if pending is None or pending[0] != code:
             return self.screen(chat, "Подтверждение устарело.", message=message)
         del self.confirmations[chat]
-        _, count = pending
-        squad = self.panel.squad()
+        _, count, squad = pending
         self.screen(chat, f"Создаю учётные записи: 0 из {count}", message=message)
         users, failures = [], []
         last_update = time.monotonic()
@@ -531,7 +626,7 @@ class Bot:
                 if value.isascii() and value.isdecimal() and len(value) <= 3:
                     count = int(value)
                     if 1 <= count <= self.max_batch:
-                        return self.confirm(chat, count)
+                        return self.confirm(chat, count, *self.inputs[chat])
                 return self.screen(chat, f"Введите целое число от 1 до {self.max_batch}.",
                                    [[button("Отмена", "cancel")]])
             if action is None:
@@ -542,26 +637,22 @@ class Bot:
             self.inputs.pop(chat, None)
             self.confirmations.pop(chat, None)
             return self.screen(chat, "Создание отменено.", message=message_id)
-        if action == "custom":
-            self.confirmations.pop(chat, None)
-            self.actions.pop(chat, None)
-            self.inputs[chat] = ("count",)
-            return self.screen(chat, f"Сколько записей создать? Отправьте число от 1 до {self.max_batch}.",
-                               [[button("Отмена", "cancel")]], message_id)
-        if action.startswith("count:"):
-            return self.confirm(chat, int(action.split(":")[1]), message_id)
+        if action in {"custom", "count:1"} or action in LIST_TITLES:
+            return self.choose_squad(chat, action, message_id)
+        if action.startswith("squads:"):
+            _, code, page = action.split(":")
+            return self.squad_page(chat, code, int(page), message_id)
+        if action.startswith("squad:"):
+            _, code, index = action.split(":")
+            return self.select_squad(chat, code, int(index), message_id)
+        if action.startswith("squadcancel:"):
+            pending = self.squad_choices.get(chat)
+            if pending and pending[0] == action.split(":")[1]:
+                del self.squad_choices[chat]
+                return self.screen(chat, "Выбор отменён.", message=message_id)
+            return
         if action.startswith("create:"):
             return self.create(chat, action.split(":")[1], message_id)
-        if action in {"active", "all"}:
-            self.inputs.pop(chat, None)
-            self.confirmations.pop(chat, None)
-            self.actions.pop(chat, None)
-            progress = self.screen(chat, "Загружаю подписки GO…", message=message_id)
-            if message_id is None:
-                message_id = progress["message_id"]
-            users = list(self.panel.users(active_only=action == "active"))
-            title = "Активные подписки GO" if action == "active" else "Все подписки GO"
-            return self.results(chat, f"{title}: {len(users)}", users, message_id)
         if action.startswith("page:"):
             self.actions.pop(chat, None)
             _, code, index = action.split(":")
@@ -603,8 +694,8 @@ class Bot:
                     chat = (envelope.get("message") or {}).get("chat", {}).get("id")
                     if chat in self.admins:
                         try:
-                            self.screen(chat, "Не удалось завершить операцию. Проверьте активные подписки GO.",
-                                        [[button("Активные подписки GO", "active")]])
+                            self.screen(chat, "Не удалось завершить операцию. Проверьте активные подписки.",
+                                        [[button("Активные подписки", "active")]])
                         except ApiError:
                             pass
 

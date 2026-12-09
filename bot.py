@@ -437,7 +437,7 @@ class Bot:
                 controls.extend(("\n", table_button("Открыть", url=url)))
             if user_id:
                 issued, issue = self.issue_button(user_id, index, code)
-                controls.append("\n")
+                controls.append("\n\n" if url else "\n")
                 if issued:
                     controls.append("Выдана ")
                 controls.append(issue)

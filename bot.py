@@ -80,7 +80,7 @@ class Bot:
         }
         if message is not None:
             return self.call("editMessageText", message_id=message, **payload)
-        return self.call("sendMessage", protect_content=True, **payload)
+        return self.call("sendMessage", **payload)
 
     def table(self, chat, title, headers, data, rows, message=None, *,
               details=(), extra_tables=(), fallback_row_names=False):
@@ -100,7 +100,7 @@ class Bot:
         try:
             if message is not None:
                 return self.call("editMessageText", message_id=message, **payload)
-            return self.call("sendRichMessage", protect_content=True, **payload)
+            return self.call("sendRichMessage", **payload)
         except ApiError as error:
             if error.status not in {400, 404}:
                 raise
@@ -130,7 +130,7 @@ class Bot:
         self.confirmations.pop(chat, None)
         self.squad_choices.pop(chat, None)
         return self.call("sendMessage", chat_id=chat, text="Управление подписками",
-                         protect_content=True, reply_markup={
+                         reply_markup={
                              "keyboard": [[{"text": label} for label, _ in row] for row in MENU_KEYS],
                              "resize_keyboard": True,
                              "is_persistent": True,
@@ -319,7 +319,7 @@ class Bot:
                 "Выдано" if user_id in issued_ids else "Не выдано",
             ])
         self.telegram.call("POST", "/sendDocument",
-                           data={"chat_id": str(chat), "protect_content": "true"},
+                           data={"chat_id": str(chat)},
                            files={"document": ("subscriptions.csv", buffer.getvalue().encode("utf-8-sig"), "text/csv")})
 
     def back_to_list(self, chat, page):

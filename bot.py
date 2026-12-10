@@ -5,6 +5,7 @@ import os
 import secrets
 import sqlite3
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from api import Api, ApiError
 from panel import Panel
 from presentation import button, subscription, table_button, traffic, utc_date
 from squads import squad_options
+from strelochnik import ExportError, fetch_txt, subscription_parts
 
 
 PAGE_SIZE = 8
@@ -21,6 +23,7 @@ STATUSES = {"ACTIVE": "Активна", "DISABLED": "Отключена", "LIMIT
 ACCOUNT_ACTIONS = {"disable": "деактивировать", "enable": "активировать", "delete": "удалить"}
 MENU_KEYS = (
     (("Создать одну", "count:1"), ("Своё количество", "custom")),
+    (("TXT для Стрелочника", "txtlink"),),
     (("Готовые", "active"), ("Все", "all"), ("Используемые", "used")),
 )
 MENU_ACTIONS = {label: action for row in MENU_KEYS for label, action in row}
@@ -202,7 +205,9 @@ class Bot:
         code = secrets.token_hex(8)
         self.confirmations[chat] = (code, count, squad, name)
         self.screen(chat, f"Создать учётные записи: {count}\nСквад: {name}\nСрок в панели: до {self.panel.expiry[:10]}", [
-            [button("Создать", f"create:{code}", "success"), button("Отмена", "cancel")],
+            [button("Создать", f"create:{code}", "success")],
+            [button("Создать для Стрелочника (без HWID)", f"stcreate:{code}")],
+            [button("Отмена", "cancel")],
         ], message)
 
     def issue_button(self, user_id, page, issued, code=""):
@@ -385,6 +390,8 @@ class Bot:
         else:
             data.append(("Зарегистрированные устройства", "Нет устройств" if devices == [] else "Данные недоступны"))
         rows = []
+        if url and user.get("status") == "ACTIVE":
+            rows.append([button("TXT для Стрелочника", f"txt:{user_id}:{page}")])
         status_action = "enable" if user.get("status") == "DISABLED" else "disable"
         rows.append([button(ACCOUNT_ACTIONS[status_action].capitalize(),
                             f"action:{status_action}:{user_id}:{page}")])
@@ -412,7 +419,7 @@ class Bot:
 
     def verify_action(self, chat, token, message):
         pending = self.actions.get(chat)
-        if pending is None or pending[0] != token or pending[4]:
+        if pending is None or pending[0] != token or pending[1] not in ACCOUNT_ACTIONS or pending[4]:
             return self.screen(chat, "Подтверждение устарело.", message=message)
         del self.actions[chat]
         _, action, user_id, page, _ = pending
@@ -433,7 +440,7 @@ class Bot:
 
     def apply_action(self, chat, token, message):
         pending = self.actions.get(chat)
-        if pending is None or pending[0] != token or not pending[4]:
+        if pending is None or pending[0] != token or pending[1] not in ACCOUNT_ACTIONS or not pending[4]:
             return self.screen(chat, "Подтверждение устарело.", message=message)
         del self.actions[chat]
         _, action, user_id, page, _ = pending
@@ -454,7 +461,106 @@ class Bot:
             return self.card(chat, user_id, page, message)
         return self.screen(chat, text, [[self.back_to_list(chat, page)]], message)
 
-    def create(self, chat, code, message):
+    def receive_txt_links(self, chat, value):
+        links = [line.strip() for line in value.splitlines() if line.strip()]
+        if not 1 <= len(links) <= self.max_batch:
+            return self.screen(chat, f"Пришлите от 1 до {self.max_batch} ссылок, каждую с новой строки.")
+        users = []
+        seen = set()
+        try:
+            for index, link in enumerate(links, 1):
+                base, short_id = subscription_parts(link)
+                if short_id in seen:
+                    raise ExportError("Эта подписка указана дважды.")
+                user = self.panel.user_by_short_id(short_id)
+                if user is None or base != subscription_parts(subscription(user))[0]:
+                    raise ExportError("Ссылка не совпадает с подпиской в нашей панели.")
+                seen.add(short_id)
+                users.append(user)
+        except (ApiError, ExportError) as error:
+            return self.screen(chat, f"Строка {index}. {error}", [[button("Отмена", "cancel")]])
+        self.inputs.pop(chat, None)
+        return self.prepare_txt(chat, users)
+
+    def prepare_txt(self, chat, users, page=0, message=None):
+        self.actions.pop(chat, None)
+        if not users or any(not user or user.get("status") != "ACTIVE" for user in users):
+            return self.screen(chat, "Для выгрузки нужны активные подписки.", message=message)
+        try:
+            for user in users:
+                subscription_parts(subscription(user))
+        except ExportError as error:
+            return self.screen(chat, f"{user['username']} · {error}", message=message)
+        changes = [user["username"] for user in users if user.get("hwidDeviceLimit") != 0]
+        if changes:
+            token = secrets.token_hex(8)
+            targets = [(u["id"], u["shortUuid"], u.get("hwidDeviceLimit") != 0) for u in users]
+            self.actions[chat] = (token, "txt", targets, page, False)
+            names = ", ".join(changes[:8])
+            if len(changes) > 8:
+                names += f" и ещё {len(changes) - 8}"
+            cancel = f"card:{users[0]['id']}:{page}" if len(users) == 1 else "cancel"
+            return self.screen(chat, f"Отключить проверку HWID для {names} и получить TXT?",
+                               [[button("Отключить HWID и получить TXT", f"stapply:{token}")],
+                                [button("Отмена", cancel)]], message)
+        return self.send_txt(chat, users)
+
+    def send_txt(self, chat, users, *, preparation_errors=()):
+        total = len(users) + len(preparation_errors)
+        files, failures = [], list(preparation_errors)
+        for user in users:
+            try:
+                content = fetch_txt(user)
+            except ExportError as error:
+                failures.append(f"{user['username']} · {error}")
+                continue
+            files.append((f"strelochnik-{user['id']}.txt", content))
+        if files:
+            if total == 1:
+                name, data = files[0]
+                document = (name, data, "text/plain")
+                caption = f"Стрелочник · {users[0]['username']} · ключей: {len(data.splitlines())}"
+            else:
+                buffer = io.BytesIO()
+                with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                    for name, data in files:
+                        archive.writestr(name, data)
+                document = ("strelochnik.zip", buffer.getvalue(), "application/zip")
+                caption = f"TXT для Стрелочника · готово {len(files)} из {total}. В имени файла указан ID подписки."
+            self.telegram.call("POST", "/sendDocument", data={"chat_id": str(chat), "caption": caption},
+                               files={"document": document})
+        if failures:
+            self.screen(chat, ("Не удалось собрать TXT:\n" + "\n".join(failures))[:3900])
+
+    def apply_txt(self, chat, token, message):
+        pending = self.actions.get(chat)
+        if not pending or pending[0] != token or pending[1] != "txt":
+            return self.screen(chat, "Подтверждение устарело.", message=message)
+        del self.actions[chat]
+        _, _, targets, _, _ = pending
+        users = []
+        for user_id, short_id, allow_change in targets:
+            user = self.panel.user(user_id)
+            if (not user or user.get("shortUuid") != short_id or user.get("status") != "ACTIVE"
+                    or (not allow_change and user.get("hwidDeviceLimit") != 0)):
+                return self.screen(chat, "Подписки изменились. Начните выгрузку заново.", message=message)
+            users.append(user)
+        updated, failures = [], []
+        for user in users:
+            if user.get("hwidDeviceLimit") != 0:
+                try:
+                    result = self.panel.disable_hwid(user["id"])
+                except ApiError:
+                    result = None
+                if (not result or result.get("hwidDeviceLimit") != 0 or result.get("status") != "ACTIVE"
+                        or result.get("shortUuid") != user["shortUuid"]):
+                    failures.append(f"{user['username']} · панель не подтвердила отключение HWID.")
+                    continue
+                user = result
+            updated.append(user)
+        return self.send_txt(chat, updated, preparation_errors=failures)
+
+    def create(self, chat, code, message, *, strelochnik=False):
         pending = self.confirmations.get(chat)
         if pending is None or pending[0] != code:
             return self.screen(chat, "Подтверждение устарело.", message=message)
@@ -466,7 +572,7 @@ class Bot:
         for index in range(1, count + 1):
             username = f"{name.lower()}_{code}_{index:03d}"
             try:
-                users.append(self.panel.create(username, squad, name))
+                users.append(self.panel.create(username, squad, name, strelochnik=strelochnik))
             except ApiError as error:
                 failures.append(username)
                 LOG.warning("Creation failed for %s (%s)", username, error)
@@ -489,6 +595,8 @@ class Bot:
         if missing:
             details.append(f"Без ссылки в ответе панели: {missing}")
         self.results(chat, title, users, message, details=details)
+        if strelochnik and users:
+            self.prepare_txt(chat, users)
 
     def dispatch(self, update):
         callback = update.get("callback_query")
@@ -517,6 +625,8 @@ class Bot:
                 return self.menu(chat)
             action = MENU_ACTIONS.get(value)
             message_id = None
+            if action is None and self.inputs.get(chat) == "txt":
+                return self.receive_txt_links(chat, value)
             if action is None and chat in self.inputs:
                 if value.isascii() and value.isdecimal() and len(value) <= 3:
                     count = int(value)
@@ -528,10 +638,23 @@ class Bot:
                 return
         if action == "menu":
             return self.menu(chat)
+        if action == "txtlink":
+            self.actions.pop(chat, None)
+            self.confirmations.pop(chat, None)
+            self.squad_choices.pop(chat, None)
+            self.inputs[chat] = "txt"
+            return self.screen(chat, "Пришлите одну или несколько персональных ссылок, каждую с новой строки.",
+                               [[button("Отмена", "cancel")]], message_id)
+        if action.startswith("txt:"):
+            _, user_id, page = action.split(":")
+            return self.prepare_txt(chat, [self.panel.user(int(user_id))], int(page), message_id)
+        if action.startswith("stapply:"):
+            return self.apply_txt(chat, action.split(":")[1], message_id)
         if action == "cancel":
             self.inputs.pop(chat, None)
             self.confirmations.pop(chat, None)
-            return self.screen(chat, "Создание отменено.", message=message_id)
+            self.actions.pop(chat, None)
+            return self.screen(chat, "Операция отменена.", message=message_id)
         if action in {"custom", "count:1"} or action in LIST_TITLES:
             return self.choose_squad(chat, action, message_id)
         if action.startswith("squads:"):
@@ -546,6 +669,8 @@ class Bot:
                 del self.squad_choices[chat]
                 return self.screen(chat, "Выбор отменён.", message=message_id)
             return
+        if action.startswith("stcreate:"):
+            return self.create(chat, action.split(":")[1], message_id, strelochnik=True)
         if action.startswith("create:"):
             return self.create(chat, action.split(":")[1], message_id)
         if action.startswith("page:"):

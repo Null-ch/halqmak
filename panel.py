@@ -19,7 +19,7 @@ class Panel:
     def squads(self):
         return self.call("GET", "/internal-squads")["internalSquads"]
 
-    def create(self, username, squad, squad_name):
+    def create(self, username, squad, squad_name, *, strelochnik=False):
         try:
             user = self.call("POST", "/users", json={
                 "username": username,
@@ -28,6 +28,7 @@ class Panel:
                 "trafficLimitBytes": 0,
                 "trafficLimitStrategy": "NO_RESET",
                 "activeInternalSquads": [squad],
+                **({"hwidDeviceLimit": 0} if strelochnik else {}),
                 "tag": squad_name.upper(),
             })
         except ApiError as error:
@@ -88,6 +89,24 @@ class Panel:
                 return None
             raise
         return user if user.get("id") == user_id else None
+
+    def user_by_short_id(self, short_id):
+        try:
+            user = self.call("GET", f"/users/by-short-uuid/{short_id}")
+        except ApiError as error:
+            if error.status == 404:
+                return None
+            raise
+        return user if user.get("shortUuid") == short_id else None
+
+    def disable_hwid(self, user_id):
+        # PATCH is scoped to one user. Re-read even on a timeout after commit.
+        try:
+            self.call("PATCH", "/users", json={"id": user_id, "hwidDeviceLimit": 0})
+        except ApiError as error:
+            if error.status is not None and error.status < 500:
+                raise
+        return self.user(user_id)
 
     def devices(self, user_id):
         try:

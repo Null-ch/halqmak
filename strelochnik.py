@@ -3,9 +3,9 @@ import ipaddress
 import json
 import os
 import re
-from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urldefrag, urlencode, urljoin, urlsplit, urlunsplit
 
-from api import Api, ApiError
+import requests
 
 
 class ExportError(ValueError):
@@ -21,7 +21,7 @@ def subscription_parts(value):
     except (AttributeError, ValueError):
         raise ExportError("Некорректная ссылка подписки.") from None
     if (url.scheme != "https" or not host or url.username is not None
-            or url.password is not None or url.query or url.fragment):
+            or url.password is not None or "\\" in url.netloc or url.query or url.fragment):
         raise ExportError("Пришлите персональную HTTPS-ссылку на подписку.")
     path = url.path.rstrip("/").removesuffix("/json").rstrip("/")
     token = path.rsplit("/", 1)[-1]
@@ -142,13 +142,61 @@ def export_keys(document, aliases=None):
     return ("\r\n".join(sorted(lines, key=lines.get)) + "\r\n").encode("utf-8")
 
 
+def _https_origin(url):
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+            or parts.password is not None or "\\" in parts.netloc):
+        raise ValueError("Invalid HTTPS origin")
+    return parts.hostname, 443 if parts.port is None else parts.port
+
+
+def _subscription_json(url):
+    allowed = {_https_origin(url)}
+    extra = os.getenv("STRELOCHNIK_REDIRECT_ORIGIN", "").strip()
+    if extra:
+        try:
+            parts = urlsplit(extra)
+            if parts.path not in ("", "/") or parts.query or parts.fragment:
+                raise ValueError("Expected an origin")
+            allowed.add(_https_origin(extra))
+        except ValueError:
+            raise ExportError("Проверьте HTTPS-домен в STRELOCHNIK_REDIRECT_ORIGIN.") from None
+
+    headers = {"User-Agent": "Strelochnik/0.5", "Accept": "application/json"}
+    visited = set()
+    for _ in range(6):  # Initial request and up to five redirects.
+        if url in visited:
+            raise ExportError("Сервис подписок возвращает циклическое перенаправление.")
+        visited.add(url)
+        try:
+            with requests.get(url, headers=headers, allow_redirects=False, timeout=15, stream=True) as response:
+                if response.status_code not in (301, 302, 303, 307, 308):
+                    if not 200 <= response.status_code < 300:
+                        raise ExportError(f"Сервис подписок вернул HTTP {response.status_code}.")
+                    try:
+                        return response.json()
+                    except ValueError:
+                        raise ExportError("Конечный адрес подписки не вернул Xray JSON.") from None
+                location = response.headers.get("Location", "").strip()
+                if not location:
+                    raise ExportError("Сервис подписок вернул перенаправление без адреса.")
+                try:
+                    url = urldefrag(urljoin(url, location)).url
+                    origin = _https_origin(url)
+                except ValueError:
+                    raise ExportError("Сервис подписок вернул некорректный адрес перенаправления.") from None
+                if origin not in allowed:
+                    raise ExportError("Подписка перенаправляет на другой домен или порт. "
+                                      "Проверьте STRELOCHNIK_REDIRECT_ORIGIN в настройках бота.")
+        except requests.RequestException:
+            raise ExportError("Не удалось соединиться с сервисом подписок или прочитать ответ.") from None
+    raise ExportError("Сервис подписок вернул больше пяти перенаправлений.")
+
+
 def fetch_txt(user):
     base, _ = subscription_parts(user.get("subscriptionUrl", ""))
-    # Use the URL returned by our panel, without the administrative bearer token.
     try:
-        result = Api("Сервис подписок", base).call(
-            "GET", "/json", headers={"User-Agent": "Strelochnik/0.5", "Accept": "application/json"},
-        )
-    except ApiError as error:
-        raise ExportError(f"Не удалось получить Xray JSON по подписке ({error}).") from None
+        result = _subscription_json(base + "/json")
+    except ExportError as error:
+        raise ExportError(f"Не удалось получить Xray JSON по подписке. {error}") from None
     return export_keys(result, server_names())

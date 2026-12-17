@@ -1,14 +1,18 @@
 import io
+import json
+import os
 import sqlite3
 import unittest
 import zipfile
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import requests
+
 from api import ApiError
 from bot import Bot
 from panel import Panel
-from strelochnik import ExportError, export_keys, subscription_parts
+from strelochnik import ExportError, export_keys, fetch_txt, subscription_parts
 
 
 def account(n, limit):
@@ -53,6 +57,63 @@ class ConverterTests(unittest.TestCase):
         for url in ["http://subs.example/aa", "https://u@subs.example/aa", "https://subs.example/aa?token=x"]:
             with self.assertRaises(ExportError):
                 subscription_parts(url)
+
+
+class SubscriptionRedirectTests(unittest.TestCase):
+    def setUp(self):
+        self.user = account(7, 0)
+        self.url = self.user["subscriptionUrl"] + "/json"
+        self.get = self.enterContext(patch("strelochnik.requests.get"))
+        self.enterContext(patch.dict(os.environ, {"STRELOCHNIK_REDIRECT_ORIGIN": ""}))
+
+    def response(self, status, location=None, body=b""):
+        response = requests.Response()
+        response.status_code = status
+        response.raw = io.BytesIO(body)
+        if location:
+            response.headers["Location"] = location
+        return response
+
+    def test_domain_migration_and_trailing_slash(self):
+        os.environ["STRELOCHNIK_REDIRECT_ORIGIN"] = "https://new.example:443"
+        new = "https://new.example/share/short_7/json"
+        self.get.side_effect = [self.response(301, new), self.response(308, "json/"),
+                                self.response(200, body=json.dumps(config()).encode())]
+        self.assertEqual(fetch_txt(self.user), export_keys(config()))
+        self.assertEqual([call.args[0] for call in self.get.call_args_list], [self.url, new, new + "/"])
+        for call in self.get.call_args_list:
+            self.assertFalse(call.kwargs["allow_redirects"])
+            self.assertEqual(call.kwargs["headers"], {"Accept": "application/json", "User-Agent": "Strelochnik/0.5"})
+
+    def test_untrusted_or_invalid_redirect(self):
+        for url in ("http://subs.example/share/short_7/json", "//foreign.example/path",
+                    "https://subs.example:444/path", "https://user@subs.example/path"):
+            with self.subTest(url=url):
+                self.get.reset_mock()
+                self.get.return_value = self.response(302, url)
+                with self.assertRaises(ExportError):
+                    fetch_txt(self.user)
+                self.get.assert_called_once()
+
+    def test_missing_location_or_loop(self):
+        for location in (None, "/share/short_7/json#fragment"):
+            with self.subTest(location=location):
+                self.get.reset_mock()
+                self.get.return_value = self.response(301, location)
+                with self.assertRaises(ExportError):
+                    fetch_txt(self.user)
+                self.get.assert_called_once()
+
+    def test_hop_limit(self):
+        self.get.side_effect = [self.response(307, f"/next/{i}") for i in range(6)]
+        with self.assertRaisesRegex(ExportError, "пяти"):
+            fetch_txt(self.user)
+        self.assertEqual(self.get.call_count, 6)
+
+    def test_html_landing_page(self):
+        self.get.side_effect = [self.response(303, "/landing"), self.response(200, body=b"<html/>")]
+        with self.assertRaisesRegex(ExportError, "Конечный адрес"):
+            fetch_txt(self.user)
 
 
 class BotTests(unittest.TestCase):

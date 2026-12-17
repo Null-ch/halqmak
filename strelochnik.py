@@ -150,10 +150,10 @@ def _https_origin(url):
     return parts.hostname, 443 if parts.port is None else parts.port
 
 
-def _subscription_json(url):
+def _subscription_json(url, *, direct=False):
     allowed = {_https_origin(url)}
     extra = os.getenv("STRELOCHNIK_REDIRECT_ORIGIN", "").strip()
-    if extra:
+    if extra and not direct:
         try:
             parts = urlsplit(extra)
             if parts.path not in ("", "/") or parts.query or parts.fragment:
@@ -177,6 +177,8 @@ def _subscription_json(url):
                         return response.json()
                     except ValueError:
                         raise ExportError("Конечный адрес подписки не вернул Xray JSON.") from None
+                if direct:
+                    raise ExportError(f"Прямой запрос к панели вернул HTTP {response.status_code}.")
                 location = response.headers.get("Location", "").strip()
                 if not location:
                     raise ExportError("Сервис подписок вернул перенаправление без адреса.")
@@ -194,9 +196,24 @@ def _subscription_json(url):
 
 
 def fetch_txt(user):
-    base, _ = subscription_parts(user.get("subscriptionUrl", ""))
+    direct = os.getenv("STRELOCHNIK_SOURCE", "subscription").strip().lower() == "panel"
+    if direct:
+        short_id = user.get("shortUuid")
+        if not isinstance(short_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", short_id):
+            raise ExportError("Панель не вернула корректный идентификатор подписки.")
+        panel = os.getenv("REM_BASE_URL", "").rstrip("/")
+        try:
+            _https_origin(panel)
+            parts = urlsplit(panel)
+            if parts.query or parts.fragment or not parts.path.endswith("/api"):
+                raise ValueError
+        except ValueError:
+            raise ExportError("Проверьте адрес API панели в REM_BASE_URL.") from None
+        base = f"{panel}/sub/{short_id}"
+    else:
+        base, _ = subscription_parts(user.get("subscriptionUrl", ""))
     try:
-        result = _subscription_json(base + "/json")
+        result = _subscription_json(base + "/json", direct=direct)
     except ExportError as error:
         raise ExportError(f"Не удалось получить Xray JSON по подписке. {error}") from None
     return export_keys(result, server_names())

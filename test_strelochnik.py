@@ -64,7 +64,7 @@ class SubscriptionRedirectTests(unittest.TestCase):
         self.user = account(7, 0)
         self.url = self.user["subscriptionUrl"] + "/json"
         self.get = self.enterContext(patch("strelochnik.requests.get"))
-        self.enterContext(patch.dict(os.environ, {"STRELOCHNIK_REDIRECT_ORIGIN": ""}))
+        self.enterContext(patch.dict(os.environ, {"STRELOCHNIK_REDIRECT_ORIGIN": "", "STRELOCHNIK_SOURCE": "subscription"}))
 
     def response(self, status, location=None, body=b""):
         response = requests.Response()
@@ -73,6 +73,25 @@ class SubscriptionRedirectTests(unittest.TestCase):
         if location:
             response.headers["Location"] = location
         return response
+
+    def test_panel_source(self):
+        os.environ.update(STRELOCHNIK_SOURCE="panel", REM_BASE_URL="https://panel.example/api/")
+        self.get.return_value = self.response(200, body=json.dumps(config()).encode())
+        self.assertEqual(fetch_txt(self.user), export_keys(config()))
+        self.get.assert_called_once_with("https://panel.example/api/sub/short_7/json",
+            headers={"Accept": "application/json", "User-Agent": "Strelochnik/0.5"},
+            allow_redirects=False, stream=True, timeout=15)
+
+    def test_panel_rejects_redirect_and_invalid_id(self):
+        os.environ.update(STRELOCHNIK_SOURCE="panel", REM_BASE_URL="https://panel.example/api",
+                          STRELOCHNIK_REDIRECT_ORIGIN="https://new.example")
+        for target in ["/other", "https://new.example/json"]:
+            self.get.return_value = self.response(301, target)
+            with self.assertRaisesRegex(ExportError, "301"):
+                fetch_txt(self.user)
+        with self.assertRaises(ExportError):
+            fetch_txt(dict(self.user, shortUuid="../path"))
+        self.assertEqual(self.get.call_count, 2)
 
     def test_domain_migration_and_trailing_slash(self):
         os.environ["STRELOCHNIK_REDIRECT_ORIGIN"] = "https://new.example:443"
